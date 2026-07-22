@@ -1,0 +1,7 @@
+W4-MR dataset: CCSD + AFQMC (pt2CCSD and pt2CCSD_wrong) summary
+Energies in Hartree; 'error' columns are stochastic (blocking) error bars.
+
+name         uhf        ccsd  pt2ccsd_guide    error  pt2ccsd_trial    error  pt2ccsd_wrong_guide    error  pt2ccsd_wrong_trial    error
+----------------------------------------------------------------------------------------------------------------------------------------
+bn    -78.971847  -79.180981     -79.179910  0.00299     -79.191690  0.00096           -79.178060  0.00511           -79.188060  0.00083
+c2    -75.505314  -75.701280     -75.700320  0.00416     -75.716470  0.00030           -75.693620  0.00824           -75.715970  0.00065

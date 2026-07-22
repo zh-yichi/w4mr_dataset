@@ -1,0 +1,11 @@
+{
+  "name": "c2",
+  "charge": 0,
+  "mult": 1,
+  "spin": 0,
+  "natoms": 2,
+  "nfrozen": 2,
+  "uhf_energy": -75.50531401486225,
+  "ccsd_corr": -0.19596567083191407,
+  "ccsd_energy": -75.70127968569416
+}

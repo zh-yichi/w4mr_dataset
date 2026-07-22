@@ -1,0 +1,138 @@
+
+    ________                     _____                    
+    ___  __ \___  __________________(_)_____________ _    
+    __  /_/ /  / / /_  __ \_  __ \_  /__  __ \_  __ `/    
+    _  _, _// /_/ /_  / / /  / / /  / _  / / /  /_/ /     
+    /_/ |_| \__,_/ /_/ /_//_/ /_//_/  /_/ /_/_\__, /      
+                                             /____/       
+    _____________________________  ___________            
+    ___    |__  ____/_  __ \__   |/  /_  ____/            
+    __  /| |_  /_   _  / / /_  /|_/ /_  /                 
+    _  ___ |  __/   / /_/ /_  /  / / / /___               
+    /_/  |_/_/      \___\_\/_/  /_/  \____/               
+
+Hostname:     sharmagroup-rn
+System:       Linux
+Node:         sharmagroup-rn
+Release:      7.0.0-28-generic
+Machine:      x86_64
+Processor:    x86_64
+JAX backend:  GPU
+JAX devices:  [CudaDevice(id=0)]
+Device kind:  NVIDIA GeForce RTX 5060 Ti
+Platform:     gpu
+
+QMC Parameters
+eql_time        -         10
+n_blocks        -         10
+n_walkers       -        300
+max_memory      -       8000
+seed            -         17
+mix_precision   -       True
+trial           -   upt2ccsd
+dt              -      0.005
+n_exp_terms     -          6
+n_prop_steps    -         50
+walker_type     -        uhf
+n_batch         -          1
+max_error       -        0.0
+nchol_chunk     -        100
+free_projection -      False
+
+Load system from Integral File
+Maximum memory per walker:            26.67 MB
+Maximum number of Cholesky per chunk: 1292
+Number of Cholesky chunks:            1
+Number of Cholesky per chunk:         164
+Number of padding Cholesky:           0
+
+QMC System
+Number of electrons: (4, 4)
+Spin Multiplicity:   0
+Number of orbitals:  26
+Number of Chol:      164
+
+Initalize QMC walkers by HF
+
+Equilibration
+  1/T  nodes        weight        energy   runTime
+ 0.00      0     300.00000     -75.50532      2.70
+ 1.00      0     301.80378     -75.64795      6.38
+ 2.00      0     300.85979     -75.67137      7.04
+ 3.00      0     300.89826     -75.68093      7.70
+ 4.00      0     300.51803     -75.67177      8.36
+ 5.00      0     300.41466     -75.68500      9.02
+ 6.00      0     299.89373     -75.69864      9.69
+ 7.00      0     300.03100     -75.69634     10.35
+ 8.00      0     299.85311     -75.69120     11.01
+ 9.00      0     299.54228     -75.69660     11.67
+10.00      0     300.10830     -75.74243     12.34
+
+Sampling
+Target (raw) 0.6 x max_error = 0.00000
+blocks  nodes      weight       E_Guide     error     weightp       E_Trial     error    Walltime
+     2      0   299.38953     -75.70543   0.00396   352.71092     -75.71681   0.00106       16.42
+     3      0   299.44634     -75.70395   0.00272   353.40073     -75.71706   0.00064       16.75
+     4      0   299.43083     -75.70397   0.00192   353.20208     -75.71628   0.00090       17.04
+     5      0   299.42684     -75.70259   0.00203   353.29623     -75.71583   0.00083       17.33
+     6      0   299.37091     -75.70055   0.00263   353.45251     -75.71632   0.00083       17.62
+     7      0   299.33520     -75.69938   0.00251   354.08610     -75.71668   0.00078       17.90
+     8      0   299.30168     -75.69750   0.00288   354.57710     -75.71657   0.00068       18.19
+     9      0   299.31740     -75.69896   0.00293   355.27549     -75.71652   0.00061       18.48
+    10      0   299.32743     -75.70032   0.00295   355.82255     -75.71647   0.00055       18.77
+
+ ***** Post Propagation Process ***** 
+Total number of samples 10
+
+Remove AFQMC/Guide Outliers
+Remove samples outside Zeta > 30
+Outlier bound [-76.07989, -75.32258]
+Removed 0 Outliers
+Outliers Energy: []
+
+Remove AFQMC/pt2CCSD Outliers
+Remove samples outside Zeta > 30
+Outlier bound [-75.79268, -75.63919]
+Removed 0 Outliers
+Outliers Energy []
+
+Blocking Analysis
+
+AFQMC/Guide
+Warning: small dataset, relaxed min_nblocks to 3
+nsample = 10, max_block_size = 3, min_nblocks = 3
+   B    NB    NS  Observable     Error    dError
+   1    10    10   -75.70032   0.00295   0.00070
+   2     5    10   -75.70032   0.00416   0.00147
+   3     3     9   -75.69896   0.00252   0.00126
+Fit (variance): plateau_var = 9.578e-06 ± 4.106e-06
+Fit (error):    plateau = 0.00309 ± 0.00066
+     autocorrelation length ~ -0.1 blocks
+     plateau reached at block size ~ 3
+     !!!Failed to reach plateau in blocking
+     Return max block error
+
+AFQMC/pt2CCSD:
+Warning: small dataset, relaxed min_nblocks to 3
+nsample = 10, max_block_size = 3, min_nblocks = 3
+Blk_SZ   NBlk   NSmp      Energy     Error    dError
+     1     10     10   -75.71643   0.00055   0.00013
+     2      5     10   -75.71644   0.00029   0.00010
+     3      3      9   -75.71653   0.00047   0.00024
+Fit (variance): plateau_var = 9.07121e-08 ± 2.21205e-07
+Fit (error):    plateau_err = 0.00030 ± 0.00037
+     autocorrelation length ~ 0.1 blocks
+     plateau reached at block size ~ 1
+
+============================================================
+  AFQMC/pt2CCSD Result
+------------------------------------------------------------
+  [Guide] Average Weight                   299.32743
+  [Guide] Energy (Ha)              -75.70032 +/- 0.00416
+  [Trial] Average Weight                   355.82255
+  [Trial] Energy (Ha)              -75.71647 +/- 0.00030
+  Run Time                                    19.54s
+============================================================
+
+ ***** AFQMC Sampling Finished ***** 
+

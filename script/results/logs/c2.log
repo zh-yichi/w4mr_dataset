@@ -1,0 +1,866 @@
+
+############################################################
+# c2: charge=0 mult=1 (spin=0)
+############################################################
+#INFO: **** input file is /home/sharmagroup/sharmagroup/w4mr_dataset/script/run_w4mr.py ****
+#!/usr/bin/env python3
+"""Run CCSD + AFQMC/pt2ccsd + AFQMC/pt2ccsd_wrong for every molecule in the
+W4-MR dataset and collect the results.
+
+Layout
+------
+    geometry/*.xyz        input geometries (line 1: natoms, line 2: "<name> charge=<c> mult=<m>")
+    script/run_w4mr.py    this driver
+    script/work/<name>/   per-molecule scratch (integral files, raw afqmc.out)
+    script/results/       collected outputs (one dir, everything worth keeping)
+
+Usage
+-----
+    python run_w4mr.py all              # run every molecule (each in its own subprocess) then collect
+    python run_w4mr.py all b2 c2 o3     # run only the named molecules then collect
+    python run_w4mr.py run b2           # run a single molecule in-process (used internally by `all`)
+    python run_w4mr.py collect          # (re)build results/summary.{csv,json,out} from whatever outputs exist
+
+Each `run` produces, under results/:
+    <name>_scf.json                  UHF + CCSD energies
+    <name>_afqmc_pt2ccsd.out         AFQMC with the correct pt2ccsd trial
+    <name>_afqmc_pt2ccsd_wrong.out   AFQMC with the pt2ccsd_wrong trial
+"""
+
+import os
+os.environ.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", "platform")
+
+import sys
+import re
+import csv
+import json
+import glob
+import shutil
+import subprocess
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GEOM_DIR = os.path.abspath(os.path.join(HERE, "..", "geometry"))
+WORK_DIR = os.path.join(HERE, "work")
+RESULT_DIR = os.path.join(HERE, "results")
+
+BASIS = "ccpvdz"
+
+# Shared AFQMC options (mirrors example.py). `trial` is set per run.
+AFQMC_OPTIONS = {
+    "eql_time": 10,
+    "n_blocks": 10,
+    "n_walkers": 300,
+    "max_memory": 8000,
+    "seed": 17,
+    "mix_precision": True,
+}
+
+# The two AFQMC trials the study compares, and the output basename for each.
+TRIALS = {
+    "pt2ccsd": "upt2ccsd",
+    "pt2ccsd_wrong": "upt2ccsd_wrong",
+}
+
+
+# --------------------------------------------------------------------------- #
+# geometry parsing
+# --------------------------------------------------------------------------- #
+def parse_xyz(path):
+    """Return (name, charge, mult, atoms_string) from an xyz file.
+
+    Line 1: number of atoms. Line 2: "<name> charge=<c> mult=<m>" (2S+1).
+    """
+    with open(path) as f:
+        lines = [ln.rstrip("\n") for ln in f]
+
+    natoms = int(lines[0].split()[0])
+    header = lines[1]
+
+    name = os.path.splitext(os.path.basename(path))[0]
+    m = re.search(r"charge\s*=\s*(-?\d+)", header)
+    charge = int(m.group(1)) if m else 0
+    m = re.search(r"mult\s*=\s*(\d+)", header)
+    mult = int(m.group(1)) if m else 1
+
+    atom_lines = [ln for ln in lines[2:2 + natoms] if ln.strip()]
+    atoms = "\n".join(atom_lines)
+    return name, charge, mult, atoms
+
+
+def all_molecule_names():
+    names = []
+    for path in sorted(glob.glob(os.path.join(GEOM_DIR, "*.xyz"))):
+        names.append(os.path.splitext(os.path.basename(path))[0])
+    return names
+
+
+# --------------------------------------------------------------------------- #
+# single-molecule run (in-process)
+# --------------------------------------------------------------------------- #
+def run_molecule(name):
+    """Run UHF, CCSD and both AFQMC trials for one molecule.
+
+    Runs inside work/<name>/ so the integral/scratch files (FCIDUMP_chol,
+    amplitudes.npz, options.bin, afqmc.out) never collide between molecules.
+    """
+    import jax
+    jax.config.update("jax_enable_x64", True)
+
+    import numpy as np
+    from pyscf import gto, scf, cc
+    from afqmc import integral, launch_afqmc
+
+    xyz = os.path.join(GEOM_DIR, f"{name}.xyz")
+    mol_name, charge, mult, atoms = parse_xyz(xyz)
+    spin = mult - 1  # pyscf spin = 2S = mult - 1
+
+    os.makedirs(RESULT_DIR, exist_ok=True)
+    work = os.path.join(WORK_DIR, name)
+    os.makedirs(work, exist_ok=True)
+    os.chdir(work)
+
+    print(f"\n{'#' * 60}\n# {name}: charge={charge} mult={mult} (spin={spin})\n{'#' * 60}")
+
+    mol = gto.M(atom=atoms, basis=BASIS, charge=charge, spin=spin,
+                max_memory=40000, verbose=4)
+    mol.build()
+
+    # ---- UHF with stability optimization -------------------------------- #
+    mf = scf.UHF(mol)
+    mf.level_shift = 0.5
+    mf.max_cycle = 100
+    mf.kernel()
+
+    for _ in range(10):
+        mo_i, _, stable, _ = mf.stability(return_status=True)
+        if stable:
+            break
+        dm = mf.make_rdm1(mo_i, mf.mo_occ)
+        mf.kernel(dm0=dm)
+    print(f"UHF Energy: {mf.e_tot}")
+
+    # ---- CCSD ----------------------------------------------------------- #
+    mycc = cc.CCSD(mf)
+    mycc.set_frozen()
+    mycc.max_cycle = 100
+    mycc.kernel()
+    print(f"CCSD Energy: {mycc.e_tot}")
+
+    with open(os.path.join(RESULT_DIR, f"{name}_scf.json"), "w") as f:
+        json.dump({
+            "name": name,
+            "charge": charge,
+            "mult": mult,
+            "spin": spin,
+            "natoms": mol.natm,
+            "nfrozen": mycc.frozen,
+            "uhf_energy": float(mf.e_tot),
+            "ccsd_corr": float(mycc.e_corr),
+            "ccsd_energy": float(mycc.e_tot),
+        }, f, indent=2)
+
+    # ---- integrals + Cholesky + CC amplitudes for AFQMC ----------------- #
+    integral.prep_integral(mycc, chol_cut=1e-5)
+
+    # ---- AFQMC for each trial ------------------------------------------- #
+    for tag, trial in TRIALS.items():
+        options = dict(AFQMC_OPTIONS)
+        options["trial"] = trial
+        print(f"\n=== AFQMC [{name}] trial={trial} ===")
+        launch_afqmc.ph_afqmc(options)
+        dest = os.path.join(RESULT_DIR, f"{name}_afqmc_{tag}.out")
+        shutil.move("afqmc.out", dest)
+        print(f"saved {dest}")
+
+
+# --------------------------------------------------------------------------- #
+# driver: run each molecule in its own subprocess
+# --------------------------------------------------------------------------- #
+def run_all(names):
+    os.makedirs(RESULT_DIR, exist_ok=True)
+    log_dir = os.path.join(RESULT_DIR, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+
+    failed = []
+    for name in names:
+        print(f"\n>>> {name} ...", flush=True)
+        log_path = os.path.join(log_dir, f"{name}.log")
+        with open(log_path, "w") as logf:
+            proc = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), "run", name],
+                stdout=logf, stderr=subprocess.STDOUT,
+            )
+        if proc.returncode != 0:
+            print(f"    FAILED (rc={proc.returncode}) -- see {log_path}", flush=True)
+            failed.append(name)
+        else:
+            print(f"    done -- log: {log_path}", flush=True)
+
+    collect()
+    if failed:
+        print(f"\n{len(failed)} molecule(s) failed: {', '.join(failed)}")
+    else:
+        print("\nAll molecules finished successfully.")
+
+
+# --------------------------------------------------------------------------- #
+# result collection
+# --------------------------------------------------------------------------- #
+def _parse_afqmc_out(path):
+    """Pull (guide_e, guide_err, trial_e, trial_err) from an AFQMC/pt2ccsd out."""
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        text = f.read()
+
+    out = {}
+    m = re.search(r"\[Guide\]\s*Energy \(Ha\)\s*(-?\d+\.\d+)\s*\+/-\s*(\d+\.\d+)", text)
+    if m:
+        out["guide"] = float(m.group(1))
+        out["guide_err"] = float(m.group(2))
+    m = re.search(r"\[Trial\]+\s*Energy \(Ha\)\s*(-?\d+\.\d+)\s*\+/-\s*(\d+\.\d+)", text)
+    if m:
+        out["trial"] = float(m.group(1))
+        out["trial_err"] = float(m.group(2))
+    return out
+
+
+def collect():
+    os.makedirs(RESULT_DIR, exist_ok=True)
+    rows = []
+    for name in all_molecule_names():
+        scf_path = os.path.join(RESULT_DIR, f"{name}_scf.json")
+        if not os.path.exists(scf_path):
+            continue  # not run yet
+        with open(scf_path) as f:
+            scf = json.load(f)
+
+        good = _parse_afqmc_out(os.path.join(RESULT_DIR, f"{name}_afqmc_pt2ccsd.out"))
+        wrong = _parse_afqmc_out(os.path.join(RESULT_DIR, f"{name}_afqmc_pt2ccsd_wrong.out"))
+
+        rows.append({
+            "name": name,
+            "uhf": scf["uhf_energy"],
+            "ccsd": scf["ccsd_energy"],
+            # AFQMC/pt2CCSD (correct trial): guide + trial, each with error
+            "pt2ccsd_guide": good.get("guide"),
+            "pt2ccsd_guide_err": good.get("guide_err"),
+            "pt2ccsd_trial": good.get("trial"),
+            "pt2ccsd_trial_err": good.get("trial_err"),
+            # AFQMC/pt2CCSD_wrong: guide + trial, each with error
+            "pt2ccsd_wrong_guide": wrong.get("guide"),
+            "pt2ccsd_wrong_guide_err": wrong.get("guide_err"),
+            "pt2ccsd_wrong_trial": wrong.get("trial"),
+            "pt2ccsd_wrong_trial_err": wrong.get("trial_err"),
+        })
+
+    csv_path = os.path.join(RESULT_DIR, "summary.csv")
+    fields = ["name", "uhf", "ccsd",
+              "pt2ccsd_guide", "pt2ccsd_guide_err",
+              "pt2ccsd_trial", "pt2ccsd_trial_err",
+              "pt2ccsd_wrong_guide", "pt2ccsd_wrong_guide_err",
+              "pt2ccsd_wrong_trial", "pt2ccsd_wrong_trial_err"]
+    with open(csv_path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow([column_label(fld) for fld in fields])
+        for r in rows:
+            w.writerow([r.get(fld) for fld in fields])
+
+    with open(os.path.join(RESULT_DIR, "summary.json"), "w") as f:
+        json.dump(rows, f, indent=2)
+
+    write_summary_table(rows, fields, os.path.join(RESULT_DIR, "summary.out"))
+
+    print(f"\nCollected {len(rows)} molecule(s) -> {csv_path}")
+    for r in rows:
+        print(f"  {r['name']:8s}  CCSD={r['ccsd']}  "
+              f"pt2ccsd={r['pt2ccsd_trial']}  "
+              f"pt2ccsd_wrong={r['pt2ccsd_wrong_trial']}")
+    return rows
+
+
+def column_label(field):
+    """Header text for a field: every stochastic error column shows as 'error'."""
+    return "error" if field.endswith("_err") else field
+
+
+def write_summary_table(rows, fields, path):
+    """Render `rows` as an aligned, human-readable table -> summary.out.
+
+    Each column is padded to the width of the widest of its header and values,
+    so the header names line up above the numbers they label.
+    """
+    # How each field is rendered as text (floats to fixed precision).
+    energy_cols = {
+        "uhf", "ccsd",
+        "pt2ccsd_guide", "pt2ccsd_trial",
+        "pt2ccsd_wrong_guide", "pt2ccsd_wrong_trial",
+    }
+    err_cols = {
+        "pt2ccsd_guide_err", "pt2ccsd_trial_err",
+        "pt2ccsd_wrong_guide_err", "pt2ccsd_wrong_trial_err",
+    }
+
+    def fmt(field, value):
+        if value is None:
+            return "-"
+        if field in energy_cols:
+            return f"{value:.6f}"
+        if field in err_cols:
+            return f"{value:.5f}"
+        return str(value)
+
+    # Column widths: max of header label and all cell strings.
+    headers = [column_label(f) for f in fields]
+    cells = [[fmt(f, r.get(f)) for f in fields] for r in rows]
+    widths = [len(h) for h in headers]
+    for row in cells:
+        for i, c in enumerate(row):
+            widths[i] = max(widths[i], len(c))
+
+    # Left-align the name column, right-align everything else (numbers).
+    def render(values):
+        parts = []
+        for i, (v, w) in enumerate(zip(values, widths)):
+            parts.append(v.ljust(w) if i == 0 else v.rjust(w))
+        return "  ".join(parts)
+
+    header = render(headers)
+    sep = "-" * len(header)
+    lines = [header, sep]
+    lines += [render(row) for row in cells]
+
+    with open(path, "w") as f:
+        f.write("W4-MR dataset: CCSD + AFQMC (pt2CCSD and pt2CCSD_wrong) summary\n")
+        f.write("Energies in Hartree; 'error' columns are stochastic (blocking) error bars.\n\n")
+        f.write("\n".join(lines) + "\n")
+
+
+# --------------------------------------------------------------------------- #
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__)
+        sys.exit(1)
+
+    cmd = args[0]
+    if cmd == "run":
+        if len(args) != 2:
+            sys.exit("usage: python run_w4mr.py run <name>")
+        run_molecule(args[1])
+    elif cmd == "all":
+        names = args[1:] if len(args) > 1 else all_molecule_names()
+        run_all(names)
+    elif cmd == "collect":
+        collect()
+    else:
+        sys.exit(f"unknown command: {cmd}\n\n{__doc__}")
+
+
+if __name__ == "__main__":
+    main()
+#INFO: ******************** input file end ********************
+
+
+System: uname_result(system='Linux', node='sharmagroup-rn', release='7.0.0-28-generic', version='#28~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Jul  1 15:50:57 UTC 2', machine='x86_64')  Threads 16
+Python 3.12.13 | packaged by Anaconda, Inc. | (main, Mar 19 2026, 20:20:58) [GCC 14.3.0]
+numpy 2.4.4  scipy 1.17.1  h5py 3.16.0
+Date: Wed Jul 22 12:33:56 2026
+PySCF version 2.12.1
+PySCF path  /home/sharmagroup/sharmagroup/pyscf
+GIT ORIG_HEAD 3d1768f5e33b144b606c3d2c81c12ee54d794501
+GIT HEAD (branch master) f0861da51f017364d8bbaa20b742a94f3733305f
+
+[ENV] OLD_PYSCF_EXT_PATH 
+[ENV] PYSCF_EXT_PATH /home/sharmagroup/sharmagroup/pyscf-forge
+[CONFIG] conf_file None
+[INPUT] verbose = 4
+[INPUT] num. atoms = 2
+[INPUT] num. electrons = 12
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 0
+[INPUT] symmetry False subgroup None
+[INPUT] Mole.unit = angstrom
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 C      0.000000000000   0.000000000000   0.620000000000 AA    0.000000000000   0.000000000000   1.171630197230 Bohr   0.0
+[INPUT]  2 C      0.000000000000   0.000000000000  -0.620000000000 AA    0.000000000000   0.000000000000  -1.171630197230 Bohr   0.0
+
+nuclear repulsion = 15.3632093492903
+number of shells = 10
+number of NR pGTOs = 52
+number of NR cGTOs = 28
+basis = ccpvdz
+ecp = {}
+CPU time:         2.52
+
+
+******** <class 'pyscf.scf.uhf.UHF'> ********
+method = UHF
+initial guess = minao
+damping factor = 0
+level_shift factor = 0.5
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-09
+SCF conv_tol_grad = None
+SCF max_cycles = 100
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = /tmp/tmpvs43hurr
+max_memory 40000 MB (current use 225 MB)
+number electrons alpha = 6  beta = 6
+Set gradient conv threshold to 3.16228e-05
+init E= -75.6310624769056
+  alpha nocc = 6  HOMO = 0.0566770906757295  LUMO = 0.180347438648326
+  beta  nocc = 6  HOMO = 0.0496295893845041  LUMO = 0.175306879524052
+cycle= 1 E= -75.352367018338  delta_E= 0.279  |g|= 0.217  |ddm|= 1.03
+  alpha nocc = 6  HOMO = -0.511116892203507  LUMO = 0.343224255210458
+  beta  nocc = 6  HOMO = -0.512085040591114  LUMO = 0.344304822632327
+cycle= 2 E= -75.3838575781551  delta_E= -0.0315  |g|= 0.0531  |ddm|= 0.149
+  alpha nocc = 6  HOMO = -0.455487859179316  LUMO = 0.397326483859715
+  beta  nocc = 6  HOMO = -0.455865632132557  LUMO = 0.397366524585828
+cycle= 3 E= -75.3860334153147  delta_E= -0.00218  |g|= 0.0237  |ddm|= 0.0434
+  alpha nocc = 6  HOMO = -0.455114996486834  LUMO = 0.395912678293885
+  beta  nocc = 6  HOMO = -0.455238015391668  LUMO = 0.395726060652164
+cycle= 4 E= -75.3866524160363  delta_E= -0.000619  |g|= 0.0103  |ddm|= 0.029
+  alpha nocc = 6  HOMO = -0.45557267233873  LUMO = 0.393979381564276
+  beta  nocc = 6  HOMO = -0.455596301284041  LUMO = 0.393803388870662
+cycle= 5 E= -75.3867943970466  delta_E= -0.000142  |g|= 0.00374  |ddm|= 0.0279
+  alpha nocc = 6  HOMO = -0.455480130317126  LUMO = 0.393802130194535
+  beta  nocc = 6  HOMO = -0.455493204312697  LUMO = 0.393722076735095
+cycle= 6 E= -75.3868140856717  delta_E= -1.97e-05  |g|= 0.00137  |ddm|= 0.0159
+  alpha nocc = 6  HOMO = -0.455508055362493  LUMO = 0.393704982227945
+  beta  nocc = 6  HOMO = -0.455513753060898  LUMO = 0.393679334527869
+cycle= 7 E= -75.3868167292115  delta_E= -2.64e-06  |g|= 0.000492  |ddm|= 0.00665
+  alpha nocc = 6  HOMO = -0.455513784153385  LUMO = 0.393700279051091
+  beta  nocc = 6  HOMO = -0.455515857446271  LUMO = 0.393692723635107
+cycle= 8 E= -75.3868170644491  delta_E= -3.35e-07  |g|= 0.000175  |ddm|= 0.00254
+  alpha nocc = 6  HOMO = -0.455518528090761  LUMO = 0.393696699207395
+  beta  nocc = 6  HOMO = -0.455518296954125  LUMO = 0.393696318744859
+cycle= 9 E= -75.3868171078657  delta_E= -4.34e-08  |g|= 6.16e-05  |ddm|= 0.000958
+  alpha nocc = 6  HOMO = -0.455518736460341  LUMO = 0.393696562665811
+  beta  nocc = 6  HOMO = -0.455518264116535  LUMO = 0.393697124123839
+cycle= 10 E= -75.3868171132487  delta_E= -5.38e-09  |g|= 2.16e-05  |ddm|= 0.000348
+  alpha nocc = 6  HOMO = -0.455518443317069  LUMO = 0.393696716581534
+  beta  nocc = 6  HOMO = -0.455518258861967  LUMO = 0.393696979715549
+cycle= 11 E= -75.3868171138823  delta_E= -6.34e-10  |g|= 7.64e-06  |ddm|= 0.000125
+  alpha nocc = 6  HOMO = -0.455519070413758  LUMO = -0.106302706296068
+  beta  nocc = 6  HOMO = -0.455519056781385  LUMO = -0.10630314609585
+Extra cycle  E= -75.3868171139555  delta_E= -7.33e-11  |g|= 2.66e-06  |ddm|= 5.28e-05
+converged SCF energy = -75.3868171139555  <S^2> = 1.2517987e-11  2S+1 = 1
+uhf_internal: lowest eigs of H = [-0.44952199 -0.32163446 -0.32162856]
+<class 'pyscf.scf.uhf.UHF'> wavefunction has an internal instability
+
+
+******** <class 'pyscf.scf.uhf.UHF'> ********
+method = UHF
+initial guess = minao
+damping factor = 0
+level_shift factor = 0.5
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-09
+SCF conv_tol_grad = None
+SCF max_cycles = 100
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = /tmp/tmpvs43hurr
+max_memory 40000 MB (current use 248 MB)
+number electrons alpha = 6  beta = 6
+Set gradient conv threshold to 3.16228e-05
+init E= -75.4603881143217
+  alpha nocc = 6  HOMO = -0.438194732368271  LUMO = 0.519876230413098
+  beta  nocc = 6  HOMO = -0.438187131609259  LUMO = 0.519844573040022
+cycle= 1 E= -75.4802100213058  delta_E= -0.0198  |g|= 0.0803  |ddm|= 0.108
+  alpha nocc = 6  HOMO = -0.442933293217743  LUMO = 0.520230377142014
+  beta  nocc = 6  HOMO = -0.442937097203794  LUMO = 0.520236118799565
+cycle= 2 E= -75.4867707134523  delta_E= -0.00656  |g|= 0.0538  |ddm|= 0.0575
+  alpha nocc = 6  HOMO = -0.445449813248664  LUMO = 0.522986396940697
+  beta  nocc = 6  HOMO = -0.445449032482738  LUMO = 0.522976238538624
+cycle= 3 E= -75.4919544611521  delta_E= -0.00518  |g|= 0.0397  |ddm|= 0.0626
+  alpha nocc = 6  HOMO = -0.448616058359737  LUMO = 0.529828031011883
+  beta  nocc = 6  HOMO = -0.448625826139545  LUMO = 0.529851355032193
+cycle= 4 E= -75.4974550576627  delta_E= -0.0055  |g|= 0.031  |ddm|= 0.085
+  alpha nocc = 6  HOMO = -0.456223864344978  LUMO = 0.537771208876196
+  beta  nocc = 6  HOMO = -0.456192028869383  LUMO = 0.537697655096671
+cycle= 5 E= -75.5019446680378  delta_E= -0.00449  |g|= 0.0229  |ddm|= 0.0919
+  alpha nocc = 6  HOMO = -0.455928748191329  LUMO = 0.543489969601476
+  beta  nocc = 6  HOMO = -0.456017966680603  LUMO = 0.543670520654334
+cycle= 6 E= -75.5040939483403  delta_E= -0.00215  |g|= 0.0153  |ddm|= 0.0664
+  alpha nocc = 6  HOMO = -0.461568258515542  LUMO = 0.545380253765059
+  beta  nocc = 6  HOMO = -0.461446371501868  LUMO = 0.545155844857715
+cycle= 7 E= -75.505037102485  delta_E= -0.000943  |g|= 0.00844  |ddm|= 0.052
+  alpha nocc = 6  HOMO = -0.460833508278566  LUMO = 0.545674740430017
+  beta  nocc = 6  HOMO = -0.460990142937466  LUMO = 0.545948596966929
+cycle= 8 E= -75.5052419928634  delta_E= -0.000205  |g|= 0.00431  |ddm|= 0.0229
+  alpha nocc = 6  HOMO = -0.462288311057065  LUMO = 0.546936672318081
+  beta  nocc = 6  HOMO = -0.462087891040303  LUMO = 0.546589668170969
+cycle= 9 E= -75.5053032455023  delta_E= -6.13e-05  |g|= 0.00215  |ddm|= 0.0147
+  alpha nocc = 6  HOMO = -0.46139504645519  LUMO = 0.546283145817411
+  beta  nocc = 6  HOMO = -0.461481176883079  LUMO = 0.546429901987439
+cycle= 10 E= -75.5053109967123  delta_E= -7.75e-06  |g|= 0.000924  |ddm|= 0.00419
+  alpha nocc = 6  HOMO = -0.461718623042983  LUMO = 0.546527287839344
+  beta  nocc = 6  HOMO = -0.461725931988439  LUMO = 0.546540802951641
+cycle= 11 E= -75.5053133836339  delta_E= -2.39e-06  |g|= 0.000435  |ddm|= 0.00257
+  alpha nocc = 6  HOMO = -0.46173863761902  LUMO = 0.546541503693712
+  beta  nocc = 6  HOMO = -0.461736639467081  LUMO = 0.546537465584807
+cycle= 12 E= -75.5053138762663  delta_E= -4.93e-07  |g|= 0.000202  |ddm|= 0.00115
+  alpha nocc = 6  HOMO = -0.461769406242839  LUMO = 0.546559169726361
+  beta  nocc = 6  HOMO = -0.461770394997176  LUMO = 0.546560546404304
+cycle= 13 E= -75.5053139904272  delta_E= -1.14e-07  |g|= 9.34e-05  |ddm|= 0.000588
+  alpha nocc = 6  HOMO = -0.461761947279127  LUMO = 0.546559944824757
+  beta  nocc = 6  HOMO = -0.461761466603384  LUMO = 0.546559071496125
+cycle= 14 E= -75.505314010264  delta_E= -1.98e-08  |g|= 4.15e-05  |ddm|= 0.000236
+  alpha nocc = 6  HOMO = -0.461763704482033  LUMO = 0.546559839299264
+  beta  nocc = 6  HOMO = -0.461763629644705  LUMO = 0.54655966587789
+cycle= 15 E= -75.5053140140677  delta_E= -3.8e-09  |g|= 1.82e-05  |ddm|= 0.000104
+  alpha nocc = 6  HOMO = -0.461763260755869  LUMO = 0.546559684475189
+  beta  nocc = 6  HOMO = -0.461763260504339  LUMO = 0.546559674946723
+cycle= 16 E= -75.5053140147623  delta_E= -6.95e-10  |g|= 7.76e-06  |ddm|= 4.43e-05
+  alpha nocc = 6  HOMO = -0.461761826343423  LUMO = 0.046557728835576
+  beta  nocc = 6  HOMO = -0.461761790629606  LUMO = 0.0465576535620694
+Extra cycle  E= -75.5053140148623  delta_E= -9.99e-11  |g|= 3.36e-06  |ddm|= 1.55e-05
+converged SCF energy = -75.5053140148623  <S^2> = 1.6576786  2S+1 = 2.7623748
+uhf_internal: lowest eigs of H = [0.33048849 0.34269201 0.35954674]
+<class 'pyscf.scf.uhf.UHF'> wavefunction is stable in the internal stability analysis
+UHF Energy: -75.50531401486225
+
+******** <class 'pyscf.cc.uccsd.UCCSD'> ********
+CC2 = 0
+CCSD nocc = (np.int64(4), np.int64(4)), nmo = (26, 26)
+frozen orbitals 2
+max_cycle = 100
+direct = 0
+conv_tol = 1e-07
+conv_tol_normt = 1e-06
+diis_space = 6
+diis_start_cycle = 0
+diis_start_energy_diff = 1e+09
+max_memory 40000 MB (current use 249 MB)
+Init t2, MP2 energy = -0.144507289973896
+Init E_corr(UCCSD) = -0.144507289990471
+cycle = 1  E_corr(UCCSD) = -0.157998561111657  dE = -0.0134912711  norm(t1,t2) = 0.0969005
+cycle = 2  E_corr(UCCSD) = -0.167098688796746  dE = -0.00910012769  norm(t1,t2) = 0.0627519
+cycle = 3  E_corr(UCCSD) = -0.187139130498341  dE = -0.0200404417  norm(t1,t2) = 0.0512444
+cycle = 4  E_corr(UCCSD) = -0.190511788039572  dE = -0.00337265754  norm(t1,t2) = 0.0184076
+cycle = 5  E_corr(UCCSD) = -0.191127302205811  dE = -0.000615514166  norm(t1,t2) = 0.0144741
+cycle = 6  E_corr(UCCSD) = -0.194300999805699  dE = -0.0031736976  norm(t1,t2) = 0.0116411
+cycle = 7  E_corr(UCCSD) = -0.194842402829768  dE = -0.000541403024  norm(t1,t2) = 0.00742985
+cycle = 8  E_corr(UCCSD) = -0.195851338513181  dE = -0.00100893568  norm(t1,t2) = 0.00454783
+cycle = 9  E_corr(UCCSD) = -0.19599162863198  dE = -0.000140290119  norm(t1,t2) = 0.00209204
+cycle = 10  E_corr(UCCSD) = -0.196045657407871  dE = -5.40287759e-05  norm(t1,t2) = 0.000940339
+cycle = 11  E_corr(UCCSD) = -0.195960960754166  dE = 8.46966537e-05  norm(t1,t2) = 0.000397217
+cycle = 12  E_corr(UCCSD) = -0.195956489113597  dE = 4.47164057e-06  norm(t1,t2) = 0.000150505
+cycle = 13  E_corr(UCCSD) = -0.19595406889742  dE = 2.42021618e-06  norm(t1,t2) = 7.1956e-05
+cycle = 14  E_corr(UCCSD) = -0.19595972722367  dE = -5.65832625e-06  norm(t1,t2) = 3.45601e-05
+cycle = 15  E_corr(UCCSD) = -0.195962527201845  dE = -2.79997818e-06  norm(t1,t2) = 1.54667e-05
+cycle = 16  E_corr(UCCSD) = -0.195963848186668  dE = -1.32098482e-06  norm(t1,t2) = 7.7326e-06
+cycle = 17  E_corr(UCCSD) = -0.195964556001494  dE = -7.07814826e-07  norm(t1,t2) = 4.63762e-06
+cycle = 18  E_corr(UCCSD) = -0.195965322578214  dE = -7.6657672e-07  norm(t1,t2) = 2.79523e-06
+cycle = 19  E_corr(UCCSD) = -0.195965629702089  dE = -3.07123875e-07  norm(t1,t2) = 1.00566e-06
+cycle = 20  E_corr(UCCSD) = -0.195965670831914  dE = -4.1129825e-08  norm(t1,t2) = 3.16072e-07
+UCCSD converged
+E(UCCSD) = -75.70127968569416  E_corr = -0.1959656708319141
+CCSD Energy: -75.70127968569416
+
+Preparing AFQMC calculation
+Calculating Cholesky integrals
+Alpha Cholesky shape: (164, 26, 26) 
+ Beta Cholesky shape: (164, 26, 26) 
+Finished calculating Cholesky integrals
+Size of the correlation space:
+Number of electrons:        [4 4]
+Number of basis functions:  26
+Number of Cholesky vectors: 164
+
+    ________                     _____                    
+    ___  __ \___  __________________(_)_____________ _    
+    __  /_/ /  / / /_  __ \_  __ \_  /__  __ \_  __ `/    
+    _  _, _// /_/ /_  / / /  / / /  / _  / / /  /_/ /     
+    /_/ |_| \__,_/ /_/ /_//_/ /_//_/  /_/ /_/_\__, /      
+                                             /____/       
+    _____________________________  ___________            
+    ___    |__  ____/_  __ \__   |/  /_  ____/            
+    __  /| |_  /_   _  / / /_  /|_/ /_  /                 
+    _  ___ |  __/   / /_/ /_  /  / / / /___               
+    /_/  |_/_/      \___\_\/_/  /_/  \____/               
+
+Hostname:     sharmagroup-rn
+System:       Linux
+Node:         sharmagroup-rn
+Release:      7.0.0-28-generic
+Machine:      x86_64
+Processor:    x86_64
+JAX backend:  GPU
+JAX devices:  [CudaDevice(id=0)]
+Device kind:  NVIDIA GeForce RTX 5060 Ti
+Platform:     gpu
+
+QMC Parameters
+eql_time        -         10
+n_blocks        -         10
+n_walkers       -        300
+max_memory      -       8000
+seed            -         17
+mix_precision   -       True
+trial           -   upt2ccsd
+dt              -      0.005
+n_exp_terms     -          6
+n_prop_steps    -         50
+walker_type     -        uhf
+n_batch         -          1
+max_error       -        0.0
+nchol_chunk     -        100
+free_projection -      False
+
+Load system from Integral File
+Maximum memory per walker:            26.67 MB
+Maximum number of Cholesky per chunk: 1292
+Number of Cholesky chunks:            1
+Number of Cholesky per chunk:         164
+Number of padding Cholesky:           0
+
+QMC System
+Number of electrons: (4, 4)
+Spin Multiplicity:   0
+Number of orbitals:  26
+Number of Chol:      164
+
+Initalize QMC walkers by HF
+
+Equilibration
+  1/T  nodes        weight        energy   runTime
+ 0.00      0     300.00000     -75.50532      2.70
+ 1.00      0     301.80378     -75.64795      6.38
+ 2.00      0     300.85979     -75.67137      7.04
+ 3.00      0     300.89826     -75.68093      7.70
+ 4.00      0     300.51803     -75.67177      8.36
+ 5.00      0     300.41466     -75.68500      9.02
+ 6.00      0     299.89373     -75.69864      9.69
+ 7.00      0     300.03100     -75.69634     10.35
+ 8.00      0     299.85311     -75.69120     11.01
+ 9.00      0     299.54228     -75.69660     11.67
+10.00      0     300.10830     -75.74243     12.34
+
+Sampling
+Target (raw) 0.6 x max_error = 0.00000
+blocks  nodes      weight       E_Guide     error     weightp       E_Trial     error    Walltime
+     2      0   299.38953     -75.70543   0.00396   352.71092     -75.71681   0.00106       16.42
+     3      0   299.44634     -75.70395   0.00272   353.40073     -75.71706   0.00064       16.75
+     4      0   299.43083     -75.70397   0.00192   353.20208     -75.71628   0.00090       17.04
+     5      0   299.42684     -75.70259   0.00203   353.29623     -75.71583   0.00083       17.33
+     6      0   299.37091     -75.70055   0.00263   353.45251     -75.71632   0.00083       17.62
+     7      0   299.33520     -75.69938   0.00251   354.08610     -75.71668   0.00078       17.90
+     8      0   299.30168     -75.69750   0.00288   354.57710     -75.71657   0.00068       18.19
+     9      0   299.31740     -75.69896   0.00293   355.27549     -75.71652   0.00061       18.48
+    10      0   299.32743     -75.70032   0.00295   355.82255     -75.71647   0.00055       18.77
+
+ ***** Post Propagation Process ***** 
+Total number of samples 10
+
+Remove AFQMC/Guide Outliers
+Remove samples outside Zeta > 30
+Outlier bound [-76.07989, -75.32258]
+Removed 0 Outliers
+Outliers Energy: []
+
+Remove AFQMC/pt2CCSD Outliers
+Remove samples outside Zeta > 30
+Outlier bound [-75.79268, -75.63919]
+Removed 0 Outliers
+E0722 12:34:18.868271  256193 cuda_executor.cc:1213] [0] Failed to track device allocation: ALREADY_EXISTS: Allocation at address (nil) (size 0) is already tracked
+E0722 12:34:18.868319  256193 cuda_executor.cc:1213] [0] Failed to track device allocation: ALREADY_EXISTS: Allocation at address (nil) (size 0) is already tracked
+Outliers Energy []
+
+Blocking Analysis
+
+AFQMC/Guide
+Warning: small dataset, relaxed min_nblocks to 3
+nsample = 10, max_block_size = 3, min_nblocks = 3
+   B    NB    NS  Observable     Error    dError
+   1    10    10   -75.70032   0.00295   0.00070
+   2     5    10   -75.70032   0.00416   0.00147
+   3     3     9   -75.69896   0.00252   0.00126
+Fit (variance): plateau_var = 9.578e-06 ± 4.106e-06
+Fit (error):    plateau = 0.00309 ± 0.00066
+     autocorrelation length ~ -0.1 blocks
+     plateau reached at block size ~ 3
+     !!!Failed to reach plateau in blocking
+     Return max block error
+
+AFQMC/pt2CCSD:
+Warning: small dataset, relaxed min_nblocks to 3
+nsample = 10, max_block_size = 3, min_nblocks = 3
+Blk_SZ   NBlk   NSmp      Energy     Error    dError
+     1     10     10   -75.71643   0.00055   0.00013
+     2      5     10   -75.71644   0.00029   0.00010
+     3      3      9   -75.71653   0.00047   0.00024
+Fit (variance): plateau_var = 9.07121e-08 ± 2.21205e-07
+Fit (error):    plateau_err = 0.00030 ± 0.00037
+     autocorrelation length ~ 0.1 blocks
+     plateau reached at block size ~ 1
+
+============================================================
+  AFQMC/pt2CCSD Result
+------------------------------------------------------------
+  [Guide] Average Weight                   299.32743
+  [Guide] Energy (Ha)              -75.70032 +/- 0.00416
+  [Trial] Average Weight                   355.82255
+  [Trial] Energy (Ha)              -75.71647 +/- 0.00030
+  Run Time                                    19.54s
+============================================================
+
+ ***** AFQMC Sampling Finished ***** 
+
+
+    ________                     _____                    
+    ___  __ \___  __________________(_)_____________ _    
+    __  /_/ /  / / /_  __ \_  __ \_  /__  __ \_  __ `/    
+    _  _, _// /_/ /_  / / /  / / /  / _  / / /  /_/ /     
+    /_/ |_| \__,_/ /_/ /_//_/ /_//_/  /_/ /_/_\__, /      
+                                             /____/       
+    _____________________________  ___________            
+    ___    |__  ____/_  __ \__   |/  /_  ____/            
+    __  /| |_  /_   _  / / /_  /|_/ /_  /                 
+    _  ___ |  __/   / /_/ /_  /  / / / /___               
+    /_/  |_/_/      \___\_\/_/  /_/  \____/               
+
+Hostname:     sharmagroup-rn
+System:       Linux
+Node:         sharmagroup-rn
+Release:      7.0.0-28-generic
+Machine:      x86_64
+Processor:    x86_64
+JAX backend:  GPU
+JAX devices:  [CudaDevice(id=0)]
+Device kind:  NVIDIA GeForce RTX 5060 Ti
+Platform:     gpu
+
+QMC Parameters
+eql_time        -         10
+n_blocks        -         10
+n_walkers       -        300
+max_memory      -       8000
+seed            -         17
+mix_precision   -       True
+trial           - upt2ccsd_wrong
+dt              -      0.005
+n_exp_terms     -          6
+n_prop_steps    -         50
+walker_type     -        uhf
+n_batch         -          1
+max_error       -        0.0
+nchol_chunk     -        100
+free_projection -      False
+
+Load system from Integral File
+Maximum memory per walker:            26.67 MB
+Maximum number of Cholesky per chunk: 1292
+Number of Cholesky chunks:            1
+Number of Cholesky per chunk:         164
+Number of padding Cholesky:           0
+
+QMC System
+Number of electrons: (4, 4)
+Spin Multiplicity:   0
+Number of orbitals:  26
+Number of Chol:      164
+
+Initalize QMC walkers by HF
+
+Equilibration
+  1/T  nodes        weight        energy   runTime
+ 0.00      0     300.00000     -75.51170      2.98
+ 1.00      0     301.83264     -75.66493      6.65
+ 2.00      0     300.85525     -75.69165      7.31
+ 3.00      0     300.58026     -75.68733      7.97
+ 4.00      0     300.10546     -75.66640      8.64
+ 5.00      0     300.23680     -75.69647      9.30
+ 6.00      0     299.66245     -75.70219      9.96
+ 7.00      0     299.98517     -75.70105     10.62
+ 8.00      0     299.33834     -75.68568     11.28
+ 9.00      0     299.07494     -75.71398     11.94
+10.00      0     299.43322     -75.71303     12.60
+
+Sampling
+Target (raw) 0.6 x max_error = 0.00000
+blocks  nodes      weight       E_Guide     error     weightp       E_Trial     error    Walltime
+     2      0   299.42019     -75.71449   0.00170   299.42019     -75.71546   0.00369       16.26
+     3      0   299.37545     -75.71086   0.00377   299.37545     -75.71489   0.00221       16.53
+     4      0   299.31537     -75.70702   0.00467   299.31537     -75.71463   0.00159       16.76
+     5      0   299.28287     -75.70311   0.00533   299.28287     -75.71494   0.00127       17.00
+     6      0   299.23929     -75.69995   0.00538   299.23929     -75.71546   0.00116       17.23
+     7      0   299.21337     -75.69972   0.00455   299.21337     -75.71599   0.00112       17.46
+     8      0   299.13278     -75.69545   0.00581   299.13278     -75.71584   0.00099       17.69
+     9      0   299.08354     -75.69465   0.00519   299.08354     -75.71645   0.00106       17.93
+    10      0   299.05953     -75.69362   0.00475   299.05953     -75.71597   0.00107       18.16
+
+ ***** Post Propagation Process ***** 
+Total number of samples 10
+
+Remove AFQMC/Guide Outliers
+Remove samples outside Zeta > 30
+Outlier bound [-76.03044, -75.35325]
+Removed 0 Outliers
+Outliers Energy: []
+
+Remove AFQMC/pt2CCSD Outliers
+Remove samples outside Zeta > 30
+Outlier bound [-75.85383, -75.57670]
+Removed 0 Outliers
+E0722 12:34:38.555718  256653 cuda_executor.cc:1213] [0] Failed to track device allocation: ALREADY_EXISTS: Allocation at address (nil) (size 0) is already tracked
+E0722 12:34:38.555772  256653 cuda_executor.cc:1213] [0] Failed to track device allocation: ALREADY_EXISTS: Allocation at address (nil) (size 0) is already tracked
+Outliers Energy []
+
+Blocking Analysis
+
+AFQMC/Guide
+Warning: small dataset, relaxed min_nblocks to 3
+nsample = 10, max_block_size = 3, min_nblocks = 3
+   B    NB    NS  Observable     Error    dError
+   1    10    10   -75.69361   0.00475   0.00112
+   2     5    10   -75.69361   0.00601   0.00212
+   3     3     9   -75.69464   0.00824   0.00412
+Fit (variance): plateau_var = 2.431e-01 ± 3.721e+03
+Fit (error):    plateau = 0.49302 ± 3773.92019
+     autocorrelation length ~ 14279.7 blocks
+     plateau reached at block size ~ 65761
+     !!!Failed to reach plateau in blocking
+     Return max block error
+
+AFQMC/pt2CCSD:
+Warning: small dataset, relaxed min_nblocks to 3
+nsample = 10, max_block_size = 3, min_nblocks = 3
+Blk_SZ   NBlk   NSmp      Energy     Error    dError
+     1     10     10   -75.71594   0.00108   0.00025
+     2      5     10   -75.71596   0.00062   0.00022
+     3      3      9   -75.71644   0.00105   0.00053
+Fit (variance): plateau_var = 4.27303e-07 ± 1.11047e-06
+Fit (error):    plateau_err = 0.00065 ± 0.00085
+     autocorrelation length ~ 0.1 blocks
+     plateau reached at block size ~ 1
+
+============================================================
+  AFQMC/pt2CCSD Result
+------------------------------------------------------------
+  [Guide] Average Weight                   299.05953
+  [Guide] Energy (Ha)              -75.69362 +/- 0.00824
+  [Trial] Average Weight                   299.05953
+  [Trial] Energy (Ha)              -75.71597 +/- 0.00065
+  Run Time                                    18.92s
+============================================================
+
+ ***** AFQMC Sampling Finished ***** 
+
+
+=== AFQMC [c2] trial=upt2ccsd ===
+QMC script: /home/sharmagroup/sharmagroup/afqmc_lab/afqmc/afqmc/scripts/run_afqmc_pt2ccsd.py
+saved /home/sharmagroup/sharmagroup/w4mr_dataset/script/results/c2_afqmc_pt2ccsd.out
+
+=== AFQMC [c2] trial=upt2ccsd_wrong ===
+QMC script: /home/sharmagroup/sharmagroup/afqmc_lab/afqmc/afqmc/scripts/run_afqmc_pt2ccsd.py
+saved /home/sharmagroup/sharmagroup/w4mr_dataset/script/results/c2_afqmc_pt2ccsd_wrong.out

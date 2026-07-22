@@ -1,0 +1,11 @@
+{
+  "name": "bn",
+  "charge": 0,
+  "mult": 1,
+  "spin": 0,
+  "natoms": 2,
+  "nfrozen": 2,
+  "uhf_energy": -78.97184749291864,
+  "ccsd_corr": -0.20913351066985642,
+  "ccsd_energy": -79.1809810035885
+}

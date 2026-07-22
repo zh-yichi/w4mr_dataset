@@ -1,0 +1,28 @@
+[
+  {
+    "name": "bn",
+    "uhf": -78.97184749291864,
+    "ccsd": -79.1809810035885,
+    "pt2ccsd_guide": -79.17991,
+    "pt2ccsd_guide_err": 0.00299,
+    "pt2ccsd_trial": -79.19169,
+    "pt2ccsd_trial_err": 0.00096,
+    "pt2ccsd_wrong_guide": -79.17806,
+    "pt2ccsd_wrong_guide_err": 0.00511,
+    "pt2ccsd_wrong_trial": -79.18806,
+    "pt2ccsd_wrong_trial_err": 0.00083
+  },
+  {
+    "name": "c2",
+    "uhf": -75.50531401486225,
+    "ccsd": -75.70127968569416,
+    "pt2ccsd_guide": -75.70032,
+    "pt2ccsd_guide_err": 0.00416,
+    "pt2ccsd_trial": -75.71647,
+    "pt2ccsd_trial_err": 0.0003,
+    "pt2ccsd_wrong_guide": -75.69362,
+    "pt2ccsd_wrong_guide_err": 0.00824,
+    "pt2ccsd_wrong_trial": -75.71597,
+    "pt2ccsd_wrong_trial_err": 0.00065
+  }
+]
